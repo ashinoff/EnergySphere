@@ -61,12 +61,12 @@ const safeName = (s: string) => s.replace(/[\\/:*?"<>|]+/g, ' ').replace(/\s+/g,
 interface VisitRow {
   id: number; res_id: number; res_name: string; meter: string; account: string; title: string; address: string;
   lat: number | null; lon: number | null; accuracy: number | null; comment: string | null; status: 'new' | 'done';
-  created_at: Date; created_by: number | null; author: string | null; done_at: Date | null; done_by_name: string | null;
+  created_at: Date; taken_at: Date | null; created_by: number | null; author: string | null; done_at: Date | null; done_by_name: string | null;
   files: { id: number; kind: 'photo' | 'psu'; name: string; size: number }[];
 }
 const VISIT_SELECT = `
   SELECT v.id, v.res_id, r.name AS res_name, v.meter, v.account, v.title, v.address, v.lat, v.lon, v.accuracy, v.comment,
-         v.status, v.created_at, v.created_by, coalesce(a.full_name, a.username) AS author, v.done_at,
+         v.status, v.created_at, v.taken_at, v.created_by, coalesce(a.full_name, a.username) AS author, v.done_at,
          coalesce(d.full_name, d.username) AS done_by_name,
          coalesce((SELECT json_agg(json_build_object('id', f.id, 'kind', f.kind, 'name', f.name, 'size', f.size) ORDER BY f.id)
                    FROM consumers.visit_files f WHERE f.visit_id = v.id), '[]') AS files
@@ -75,7 +75,7 @@ const VISIT_SELECT = `
 const visitOut = (v: VisitRow) => ({
   id: v.id, res: { id: v.res_id, name: v.res_name }, meter: v.meter, account: v.account, title: v.title, address: v.address,
   geo: v.lat !== null && v.lon !== null ? { lat: v.lat, lon: v.lon, accuracy: v.accuracy } : null,
-  comment: v.comment, status: v.status, createdAt: v.created_at, author: v.author, doneAt: v.done_at, doneBy: v.done_by_name,
+  comment: v.comment, status: v.status, createdAt: v.created_at, takenAt: v.taken_at, author: v.author, doneAt: v.done_at, doneBy: v.done_by_name,
   deleteAt: v.done_at ? new Date(v.done_at.getTime() + KEEP_DONE_DAYS * 86_400_000) : null,
   files: v.files,
 });
@@ -162,6 +162,25 @@ export function mountConsumers(app: Express, { db }: { db: Db }) {
     res.json({ ...record, zones: zones.length > 1 ? zones : [], visits: visits.rows.map(visitOut) });
   }));
 
+  // Реестр РЭС целиком — на телефон монтёра: поиск и карточки без связи.
+  // Ячейки как в базе (значения по порядку столбцов) + названия столбцов один раз.
+  app.get('/api/consumers/offline/:resId', view, route(async (req, res) => {
+    const user = userOf(res);
+    const resId = Number(req.params.resId);
+    if (!Number.isInteger(resId) || !inScope(user, resId)) throw new HttpError(403, 'Этот РЭС вам не доступен.');
+    const head = (await db.query(
+      `SELECT r.name, g.upload_id, g.file_name AS "fileName", g.uploaded_at AS "uploadedAt", g.labels
+       FROM consumers.registries g JOIN core.res r ON r.id = g.res_id WHERE g.res_id = $1`, [resId])).rows[0];
+    if (!head) throw new HttpError(404, 'Реестр этого РЭС ещё не загружен.');
+    const { rows } = await db.query<{ id: string; meter: string; account: string; title: string; address: string; cells: unknown }>(
+      'SELECT id, meter, account, title, address, cells FROM consumers.records WHERE res_id = $1 AND upload_id = $2 ORDER BY id', [resId, head.upload_id]);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      resId, resName: head.name, fileName: head.fileName, uploadedAt: head.uploadedAt, labels: head.labels ?? [],
+      rows: rows.map(r => [Number(r.id), r.meter, r.account, r.title, r.address, r.cells]),
+    });
+  }));
+
   // Дом потребителя на карте по адресу реестра — когда телефон или платформа
   // не дают геолокацию. Точное совпадение монтёр видит сразу, похожие (та же
   // улица в другом посёлке) — списком на выбор.
@@ -245,7 +264,7 @@ export function mountConsumers(app: Express, { db }: { db: Db }) {
       destination: (_req, _file, cb) => { mkdir(tmp, { recursive: true }).then(() => cb(null, tmp), e => cb(e as Error, tmp)); },
       filename: (_req, _file, cb) => cb(null, randomUUID()),
     }),
-    limits: { fileSize: MAX_FILE_MB * 1048576, files: MAX_FILES * 2, fields: 10 },
+    limits: { fileSize: MAX_FILE_MB * 1048576, files: MAX_FILES * 2, fields: 12 },
   }).fields([{ name: 'photo', maxCount: MAX_FILES }, { name: 'psu', maxCount: MAX_FILES }]);
   const receive = (req: Request, res: Response) => new Promise<void>((ok, fail) => upload(req, res, err => {
     if (!err) return ok();
@@ -261,6 +280,9 @@ export function mountConsumers(app: Express, { db }: { db: Db }) {
     lon: z.coerce.number().min(-180).max(180).optional(),
     accuracy: z.coerce.number().min(0).max(100000).optional(),
     comment: z.string().trim().max(1000).optional(),
+    // отметка, сохранённая без связи: номер от телефона и время на месте
+    clientId: z.string().uuid().optional(),
+    takenAt: z.coerce.date().optional(),
   });
 
   app.post('/api/consumers/visits', requirePermission('consumers.field'), route(async (req, res) => {
@@ -271,7 +293,15 @@ export function mountConsumers(app: Express, { db }: { db: Db }) {
     try {
       const body = visitFields.safeParse(req.body);
       if (!body.success) throw new HttpError(400, 'Отметка заполнена некорректно.');
-      const { recordId, lat, lon, accuracy, comment } = body.data;
+      const { recordId, lat, lon, accuracy, comment, clientId } = body.data;
+      // Повторная досылка той же отметки (ответ не дошёл до телефона) — без дубля
+      if (clientId) {
+        const prior = await db.query<{ id: number }>('SELECT id FROM consumers.visits WHERE created_by = $1 AND client_id = $2', [user.id || null, clientId]);
+        if (prior.rows[0]) { res.status(200).json({ id: prior.rows[0].id, repeated: true }); return; }
+      }
+      // Время на месте: не из будущего и не старше 30 дней — иначе время приёма
+      const now = Date.now();
+      const takenAt = body.data.takenAt && body.data.takenAt.getTime() <= now + 5 * 60_000 && body.data.takenAt.getTime() >= now - 30 * 86_400_000 ? body.data.takenAt : null;
       const hasGeo = lat !== undefined && lon !== undefined;
       if (!hasGeo && !all.length) throw new HttpError(400, 'Поставьте геометку или приложите фото объекта / ПСУ.');
       const { rows } = await db.query(
@@ -284,11 +314,21 @@ export function mountConsumers(app: Express, { db }: { db: Db }) {
       const photos = await Promise.all((files.photo ?? []).map(async f => toViewable(await readFile(f.path))));
       const psu = files.psu?.length ? await psuPdf(await Promise.all(files.psu.map(f => readFile(f.path)))) : null;
 
-      const visit = await db.query<{ id: number }>(
-        `INSERT INTO consumers.visits(res_id, meter, account, title, address, lat, lon, accuracy, comment, created_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
-        [record.res_id, record.meter, record.account, record.title, record.address,
-          hasGeo ? lat : null, hasGeo ? lon : null, hasGeo ? accuracy ?? null : null, comment || null, user.id || null]);
+      let visit;
+      try {
+        visit = await db.query<{ id: number }>(
+          `INSERT INTO consumers.visits(res_id, meter, account, title, address, lat, lon, accuracy, comment, created_by, client_id, taken_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`,
+          [record.res_id, record.meter, record.account, record.title, record.address,
+            hasGeo ? lat : null, hasGeo ? lon : null, hasGeo ? accuracy ?? null : null, comment || null, user.id || null, clientId ?? null, takenAt]);
+      } catch (e) {
+        // две досылки одной отметки одновременно — вторая получает уже записанную
+        if ((e as { code?: string }).code === '23505' && clientId) {
+          const prior = await db.query<{ id: number }>('SELECT id FROM consumers.visits WHERE created_by = $1 AND client_id = $2', [user.id || null, clientId]);
+          if (prior.rows[0]) { res.status(200).json({ id: prior.rows[0].id, repeated: true }); return; }
+        }
+        throw e;
+      }
       const id = visit.rows[0].id;
       const dir = visitDir(id);
       await mkdir(dir, { recursive: true });

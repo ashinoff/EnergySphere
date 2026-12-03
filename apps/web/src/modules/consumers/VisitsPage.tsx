@@ -5,6 +5,7 @@ import { Badge, Button, Card, Empty, PageHeader, Select, useToast } from '../../
 import { IconCamera, IconCheck, IconDoc, IconDownload, IconMap } from '../../ui/icons.js';
 import type { MenuItem, ModuleMeta } from '../registry.js';
 import { fmtSize, fmtTime, loadRes, mapUrl, refreshCounts, saveFile, type ResInfo, type Visit } from './api.js';
+import { dropQueued, isOffline, queued, syncOutbox, type Queued } from './offline.js';
 
 // Отметки монтёров: new — ждут инженера РИРУ (скачать и «Завершить»), done —
 // завершённые (хранятся 3 дня), mine — что отправил сам монтёр.
@@ -26,7 +27,7 @@ export function VisitsPage({ module, page, kind }: { module: ModuleMeta; page: M
   const load = useCallback(() => {
     const params = new URLSearchParams({ status: kind });
     if (res) params.set('res', res);
-    api<Visit[]>(`/api/consumers/visits?${params}`).then(setVisits).catch(e => toast(e.message, 'error'));
+    api<Visit[]>(`/api/consumers/visits?${params}`).then(setVisits).catch(e => { if (isOffline(e)) setVisits(v => v ?? []); else toast(e.message, 'error'); });
   }, [kind, res, toast]);
   useEffect(load, [load]);
   useEffect(() => { if (me.allRes && kind !== 'mine') loadRes().then(setResList).catch(() => {}); }, [me.allRes, kind]);
@@ -55,6 +56,7 @@ export function VisitsPage({ module, page, kind }: { module: ModuleMeta; page: M
             {resList.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
           </Select>
         ) : undefined} />
+      {kind === 'mine' && <Waiting onSent={load} />}
       {!visits ? <p className="muted">Загрузка…</p>
         : !visits.length ? <Card><Empty image={module.image} {...EMPTY[kind]} /></Card>
           : (
@@ -95,6 +97,9 @@ function VisitCard({ v, kind, showRes, onComplete }: { v: Visit; kind: Kind; sho
         <div><dt>Геометка</dt><dd>{v.geo
           ? <a className="cs-link" href={mapUrl(v.geo)} target="_blank" rel="noreferrer"><IconMap size={16} />{v.geo.lat}, {v.geo.lon}{v.geo.accuracy !== null ? ` · ±${v.geo.accuracy} м` : ' · на карте'}</a>
           : <span className="muted">не ставили</span>}</dd></div>
+        {v.takenAt && Math.abs(new Date(v.createdAt).getTime() - new Date(v.takenAt).getTime()) > 5 * 60_000 && (
+          <div><dt>На месте</dt><dd>{fmtTime(v.takenAt)} <span className="muted">— без связи, ушла позже</span></dd></div>
+        )}
         <div><dt>Отправил</dt><dd>{v.author ?? 'монтёр'} · {fmtTime(v.createdAt)}</dd></div>
         {v.doneAt && <div><dt>Завершил</dt><dd>{v.doneBy ?? '—'} · {fmtTime(v.doneAt)}</dd></div>}
         {v.comment && <div className="cs-visit-card__comment"><dt>Комментарий</dt><dd>{v.comment}</dd></div>}
@@ -124,6 +129,46 @@ function VisitCard({ v, kind, showRes, onComplete }: { v: Visit; kind: Kind; sho
           {onComplete && <Button variant="primary" icon={<IconCheck size={18} />} onClick={onComplete}>Завершить</Button>}
         </div>
       )}
+    </Card>
+  );
+}
+
+// Отметки, сохранённые без связи: уйдут сами. Ошибку сервера (например, реестр
+// обновили и потребителя нет) показываем — отметку можно удалить и поставить заново.
+function Waiting({ onSent }: { onSent: () => void }) {
+  const toast = useToast();
+  const [list, setList] = useState<Queued[]>([]);
+  const [busy, setBusy] = useState(false);
+  const reload = useCallback(() => { void queued().then(setList); }, []);
+  useEffect(() => {
+    reload();
+    window.addEventListener('es-outbox', reload);
+    return () => window.removeEventListener('es-outbox', reload);
+  }, [reload]);
+  if (!list.length) return null;
+  const now = async () => {
+    setBusy(true);
+    const n = await syncOutbox().catch(() => 0);
+    setBusy(false);
+    reload();
+    if (n) { toast(`Отправлено отметок: ${n}`); onSent(); } else if (!navigator.onLine) toast('Связи всё ещё нет — отметки ждут в телефоне', 'error');
+  };
+  return (
+    <Card className="cs-waiting" title={`Ждут связи · ${list.length}`} aside={<Button variant="primary" onClick={now} disabled={busy}>{busy ? 'Отправляем…' : 'Отправить сейчас'}</Button>}>
+      <p className="muted">Сохранены в телефоне и уйдут сами, когда появится интернет. Не удаляйте Сферу и данные браузера, пока они здесь.</p>
+      <ul className="cs-waiting__list">
+        {list.map(q => (
+          <li key={q.clientId}>
+            <span className="cs-result__ids">
+              {q.label.meter && <span className="cs-chip">ПУ {q.label.meter}</span>}
+              {q.label.account && <span className="cs-chip">ЛС {q.label.account}</span>}
+            </span>
+            <span><b>{q.label.title || 'Без наименования'}</b><span className="muted"> · на месте {fmtTime(q.takenAt)} · {q.geo ? 'геометка' : 'без геометки'}, фото {q.photos.length}{q.psu.length ? ', ПСУ' : ''}</span></span>
+            {q.error && <span className="error">Сервер не принял: {q.error}</span>}
+            {q.error && <Button variant="ghost" onClick={() => dropQueued(q.clientId).then(reload)}>Удалить</Button>}
+          </li>
+        ))}
+      </ul>
     </Card>
   );
 }

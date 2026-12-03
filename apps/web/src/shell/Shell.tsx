@@ -16,6 +16,7 @@ import { AdminPage } from '../admin/AdminPage.js';
 import { IconArrowLeft, IconArrowRight, IconLock, IconSettings } from '../ui/icons.js';
 import { useToast } from '../ui/kit.js';
 import { TopBar } from './TopBar.js';
+import { startOutbox } from '../modules/consumers/offline.js';
 import { go, useRoute, type Route } from './route.js';
 
 function useNarrow() {
@@ -126,6 +127,13 @@ export function Shell() {
     document.addEventListener('visibilitychange', onShow);
     return () => { clearInterval(timer); window.removeEventListener('es-counts', poll); document.removeEventListener('visibilitychange', onShow); };
   }, [counted]);
+
+  // Отметки монтёра, сохранённые без связи, досылаются сами — на любой странице Сферы.
+  const fieldWork = can('consumers.field');
+  useEffect(() => {
+    if (!fieldWork) return;
+    return startOutbox(n => toast(n === 1 ? 'Связь появилась — отметка без связи отправлена инженеру' : `Связь появилась — отправлено отметок: ${n}`));
+  }, [fieldWork, toast]);
 
   // Модули-фреймы (анализатор, акты ТП) создаются при первом открытии и дальше
   // не пересоздаются: загруженный файл и состояние переживают переходы по разделам.

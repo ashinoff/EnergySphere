@@ -3,6 +3,7 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import EmbeddedPostgres from 'embedded-postgres';
@@ -354,4 +355,39 @@ test('ТП и карта: ТП и координаты из реестра, сп
   const adl = (await request(app).get('/api/consumers/substations').set(H.eng)).body.current;
   assert.deepEqual(adl.columns, { tp: null, coords: null });
   assert.equal(adl.substations.length, 0);
+});
+
+test('без связи: реестр РЭС на телефон, повторная досылка отметки — без дубля, время на месте', async () => {
+  // реестр своего РЭС — целиком, чужого — нельзя
+  const pack = await request(app).get(`/api/consumers/offline/${adler}`).set(H.monter);
+  assert.equal(pack.status, 200);
+  assert.equal(pack.body.resName, 'Адлерский РЭС');
+  assert.deepEqual(pack.body.labels, LABELS);
+  assert.equal(pack.body.rows.length, 1);
+  const [id, meter, account] = pack.body.rows[0];
+  assert.deepEqual([meter, account], ['123123123', '240001']);
+  assert.equal((await request(app).get(`/api/consumers/offline/${adler}`).set(H.monter2)).status, 403);
+
+  // отметка, сохранённая на телефоне в 10:00, уходит позже — дважды (ответ первой не дошёл)
+  const clientId = randomUUID();
+  const takenAt = new Date(Date.now() - 2 * 3_600_000).toISOString();
+  const send = () => request(app).post('/api/consumers/visits').set(H.monter)
+    .field('recordId', id).field('lat', '43.41').field('lon', '39.95').field('clientId', clientId).field('takenAt', takenAt);
+  const first = await send();
+  assert.equal(first.status, 201);
+  const again = await send();
+  assert.equal(again.status, 200);
+  assert.equal(again.body.id, first.body.id);
+  assert.equal(again.body.repeated, true);
+  const mine = (await request(app).get('/api/consumers/visits').query({ status: 'mine' }).set(H.monter)).body;
+  assert.equal(mine.filter((v: { id: number }) => v.id === first.body.id).length, 1);
+  const v = mine.find((x: { id: number }) => x.id === first.body.id);
+  assert.equal(new Date(v.takenAt).toISOString(), takenAt);
+  // тот же номер у другого монтёра — это его отметка, не дубль
+  assert.equal((await request(app).post('/api/consumers/visits').set(H.monter2).field('recordId', id).field('lat', '43.4').field('lon', '39.9').field('clientId', clientId)).status, 404);
+  // время из будущего не принимается — ставится время приёма
+  const future = await request(app).post('/api/consumers/visits').set(H.monter).field('recordId', id).field('lat', '43.4').field('lon', '39.9')
+    .field('clientId', randomUUID()).field('takenAt', new Date(Date.now() + 86_400_000).toISOString());
+  assert.equal(future.status, 201);
+  assert.equal((await db.query('SELECT taken_at FROM consumers.visits WHERE id=$1', [future.body.id])).rows[0].taken_at, null);
 });

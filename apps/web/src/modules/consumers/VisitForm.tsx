@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
-import { api } from '../../auth/session.js';
+import { api, ApiError } from '../../auth/session.js';
 import { Button, Card, Field, TextArea, useToast } from '../../ui/kit.js';
 import { IconCamera, IconCheck, IconDoc, IconMap, IconSearch, IconTarget, IconTrash, IconUpload } from '../../ui/icons.js';
 import { mapUrl, refreshCounts } from './api.js';
+import { enqueue, isOffline, newClientId, visitForm, type Queued } from './offline.js';
 import { MapPicker } from './MapPicker.js';
 import { shrink } from './shrink.js';
 
 // Отметка монтёра на месте: геометка, фото объекта, ПСУ (фото или PDF).
-// Всё уходит одним запросом инженерам РИРУ своего РЭС.
+// Всё уходит одним запросом инженерам РИРУ своего РЭС. Нет связи — отметка
+// остаётся в телефоне и уходит сама, когда сеть появится (offline.ts).
 // Геометка — по телефону («Моё место») или нажатием на карте: геолокацию может не
 // дать браузер, телефон или платформа (фрейм), карта работает всегда.
 // accuracy: null — место указано на карте вручную.
@@ -20,7 +22,7 @@ interface Place { lat: number; lon: number; label: string; exact: boolean; sameH
 const MAX = 10;
 const isPdf = (f: File) => f.type === 'application/pdf' || /\.pdf$/i.test(f.name);
 
-export function VisitForm({ recordId, onSent }: { recordId: number; onSent: () => void }) {
+export function VisitForm({ recordId, label, onSent }: { recordId: number; label: Queued['label']; onSent: () => void }) {
   const toast = useToast();
   const [geo, setGeo] = useState<Geo | null>(null);
   const [locating, setLocating] = useState(false);
@@ -86,27 +88,36 @@ export function VisitForm({ recordId, onSent }: { recordId: number; onSent: () =
 
   const send = async () => {
     if (!geo && !photos.length && !psu.length) { toast('Поставьте геометку или приложите фото объекта / ПСУ', 'error'); return; }
-    const form = new FormData();
-    form.set('recordId', String(recordId));
-    if (geo) {
-      form.set('lat', String(geo.lat)); form.set('lon', String(geo.lon));
-      if (geo.accuracy !== null) form.set('accuracy', String(geo.accuracy));
-    }
-    if (comment.trim()) form.set('comment', comment.trim());
     setBusy(true);
+    let visit: Queued | null = null;
     try {
       // Фото уменьшаем на телефоне: отправка и скачивание у инженера — в разы быстрее.
       setStage('Сжимаем фото…');
-      for (const f of await Promise.all(photos.map(p => shrink(p.file, 'photo')))) form.append('photo', f, f.name);
-      for (const f of await Promise.all(psu.map(p => shrink(p.file, 'psu')))) form.append('psu', f, f.name);
+      visit = {
+        clientId: newClientId(), recordId, label, geo, comment: comment.trim(), takenAt: new Date().toISOString(), error: null,
+        photos: await Promise.all(photos.map(p => shrink(p.file, 'photo'))),
+        psu: await Promise.all(psu.map(p => shrink(p.file, 'psu'))),
+      };
+      if (!navigator.onLine) throw new ApiError(0, 'Нет связи');
       setStage('Отправляем…');
-      await api('/api/consumers/visits', { method: 'POST', body: form });
+      await api('/api/consumers/visits', { method: 'POST', body: visitForm(visit) });
       toast('Отправлено инженеру РИРУ');
-      [...photos, ...psu].forEach(p => URL.revokeObjectURL(p.url));
-      setGeo(null); setShowMap(false); setPlaces(null); setPhotos([]); setPsu([]); setComment('');
-      refreshCounts();
-      onSent();
-    } catch (e) { toast((e as Error).message, 'error'); } finally { setBusy(false); setStage(''); }
+      done();
+    } catch (e) {
+      if (visit && isOffline(e)) {
+        try {
+          await enqueue(visit);
+          toast('Нет связи — отметка сохранена в телефоне и уйдёт сама, когда появится сеть');
+          done();
+        } catch (err) { toast(`Нет связи, и сохранить в телефоне не удалось: ${(err as Error).message}. Не закрывайте страницу — отправьте позже.`, 'error'); }
+      } else toast((e as Error).message, 'error');
+    } finally { setBusy(false); setStage(''); }
+  };
+  const done = () => {
+    [...photos, ...psu].forEach(p => URL.revokeObjectURL(p.url));
+    setGeo(null); setShowMap(false); setPlaces(null); setPhotos([]); setPsu([]); setComment('');
+    refreshCounts();
+    onSent();
   };
   const pickOnMap = (lat: number, lon: number) => setGeo({ lat, lon, accuracy: null });
 

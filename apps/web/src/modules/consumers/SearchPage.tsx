@@ -2,10 +2,11 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { useAuth, useMe } from '../../auth/AuthContext.js';
 import { api } from '../../auth/session.js';
 import { Badge, Button, Card, Empty, Input, PageHeader, Select, useToast } from '../../ui/kit.js';
-import { IconArrowLeft, IconMap, IconSearch } from '../../ui/icons.js';
+import { IconArrowLeft, IconDownload, IconMap, IconSearch, IconTrash } from '../../ui/icons.js';
 import type { MenuItem, ModuleMeta } from '../registry.js';
 import { fmtTime, loadRes, mapUrl, parseCoords, type Card as CardData, type Found, type ResInfo } from './api.js';
 import { RouteLinks } from './RouteLinks.js';
+import { cardOffline, downloadRegistry, dropRegistry, isOffline, rememberCard, savedRegistries, searchOffline, type SavedRegistry } from './offline.js';
 import { VisitForm } from './VisitForm.js';
 
 // Поиск потребителя по № ПУ или ЛС (часть номера тоже подходит) и карточка со
@@ -19,9 +20,10 @@ export function SearchPage({ module, page }: { module: ModuleMeta; page: MenuIte
   const [query, setQuery] = useState('');
   const [found, setFound] = useState<{ items: Found[]; more: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
-  const [card, setCard] = useState<CardData | null>(null);
+  const [card, setCard] = useState<(CardData & { savedAt?: string }) | null>(null);
+  const [offline, setOffline] = useState<'registry' | 'cards' | null>(null);   // показаны данные из телефона
 
-  useEffect(() => { loadRes().then(setResList).catch(e => toast(e.message, 'error')); }, [toast]);
+  useEffect(() => { loadRes().then(setResList).catch(e => { if (!isOffline(e)) toast(e.message, 'error'); }); }, [toast]);
 
   const search = async (e?: FormEvent) => {
     e?.preventDefault();
@@ -30,15 +32,30 @@ export function SearchPage({ module, page }: { module: ModuleMeta; page: MenuIte
     try {
       const params = new URLSearchParams({ q: query });
       if (res) params.set('res', res);
-      const result = await api<{ items: Found[]; more: boolean }>(`/api/consumers/search?${params}`);
+      let result: { items: Found[]; more: boolean };
+      try {
+        result = await api<{ items: Found[]; more: boolean }>(`/api/consumers/search?${params}`);
+        setOffline(null);
+      } catch (err) {
+        if (!isOffline(err)) throw err;
+        // Нет связи — ищем в том, что сохранено на телефоне
+        const local = await searchOffline(query, res ? Number(res) : undefined);
+        result = local; setOffline(local.source);
+      }
       setFound(result);
       setCard(null);
       if (result.items.length === 1) await open(result.items[0].id);
     } catch (err) { toast((err as Error).message, 'error'); } finally { setBusy(false); }
   };
   const open = async (id: number) => {
-    try { setCard(await api<CardData>(`/api/consumers/records/${id}`)); window.scrollTo(0, 0); }
-    catch (err) { toast((err as Error).message, 'error'); }
+    try {
+      const data = await api<CardData>(`/api/consumers/records/${id}`);
+      setCard(data); void rememberCard(data); window.scrollTo(0, 0);
+    } catch (err) {
+      const local = isOffline(err) ? await cardOffline(id) : null;
+      if (local) { setCard(local); window.scrollTo(0, 0); return; }
+      toast(isOffline(err) ? 'Нет связи, а эта карточка не сохранена на телефоне' : (err as Error).message, 'error');
+    }
   };
 
   const withRegistry = resList?.filter(r => r.registry) ?? [];
@@ -60,6 +77,9 @@ export function SearchPage({ module, page }: { module: ModuleMeta; page: MenuIte
         </span>
         <Button variant="primary" type="submit" icon={<IconSearch size={18} />} disabled={busy}>{busy ? 'Ищем…' : 'Найти'}</Button>
       </form>
+
+      {offline && <p className="cs-offline-note">Нет связи — {offline === 'registry' ? 'поиск по реестру, сохранённому на телефоне' : 'поиск по карточкам, которые вы открывали раньше'}.</p>}
+      {can('consumers.field') && withRegistry.length > 0 && !card && <OnPhone resList={withRegistry} />}
 
       {noRegistry && (
         <Card><Empty image={module.image} title="Реестр ещё не загружен"
@@ -167,10 +187,11 @@ function fieldValue(label: string, value: string) {
 }
 
 function ConsumerCard({ card, multiple, onBack, onSent, canField }:
-  { card: CardData; multiple: boolean; onBack: () => void; onSent: () => void; canField: boolean }) {
+  { card: CardData & { savedAt?: string }; multiple: boolean; onBack: () => void; onSent: () => void; canField: boolean }) {
   return (
     <div className="cs-card">
       {multiple && <Button variant="ghost" icon={<IconArrowLeft size={18} />} onClick={onBack}>К результатам поиска</Button>}
+      {card.savedAt && <p className="cs-offline-note">Нет связи — карточка из памяти телефона (сохранена {fmtTime(card.savedAt)}). Отметку можно поставить: уйдёт, когда появится сеть.</p>}
       <Card>
         <div className="cs-card__head">
           <div className="cs-result__ids">
@@ -213,7 +234,7 @@ function ConsumerCard({ card, multiple, onBack, onSent, canField }:
         </Card>
       )}
 
-      {canField && <VisitForm recordId={card.id} onSent={onSent} />}
+      {canField && <VisitForm recordId={card.id} label={{ meter: card.meter, account: card.account, title: card.title, address: card.address }} onSent={onSent} />}
     </div>
   );
 }
@@ -234,6 +255,54 @@ function ZonesCard({ zones }: { zones: [string, string][][] }) {
           </tbody>
         </table>
       </div>
+    </Card>
+  );
+}
+
+// Реестр РЭС на телефон — перед выездом туда, где нет связи: поиск и карточки
+// работают без интернета. Сохранённый реестр можно обновить или удалить.
+function OnPhone({ resList }: { resList: ResInfo[] }) {
+  const toast = useToast();
+  const [saved, setSaved] = useState<SavedRegistry[] | null>(null);
+  const [busy, setBusy] = useState<number | null>(null);
+  const [open, setOpen] = useState(false);
+  const reload = () => savedRegistries().then(setSaved);
+  useEffect(() => { void reload(); }, []);
+  const take = async (r: ResInfo) => {
+    setBusy(r.id);
+    try { const n = await downloadRegistry(r.id); toast(`${r.name}: на телефоне ${n.toLocaleString('ru-RU')} строк реестра`); await reload(); }
+    catch (e) { toast(isOffline(e) ? 'Нет связи — скачать реестр можно, когда появится интернет' : (e as Error).message, 'error'); }
+    finally { setBusy(null); }
+  };
+  const drop = async (r: ResInfo) => { await dropRegistry(r.id); await reload(); toast(`${r.name}: удалён с телефона`); };
+  if (!saved) return null;
+  const have = (id: number) => saved.find(x => x.resId === id);
+  const stale = (r: ResInfo) => { const s = have(r.id); return !!s && !!r.registry && s.uploadedAt !== r.registry.uploadedAt; };
+  return (
+    <Card className="cs-phone">
+      <button type="button" className="cs-phone__head" onClick={() => setOpen(v => !v)} aria-expanded={open}>
+        <IconDownload size={18} />
+        <span><b>На телефоне без связи</b>{saved.length ? ` · сохранено: ${saved.map(x => x.resName).join(', ')}` : ' · скачайте реестр РЭС перед выездом'}</span>
+        {resList.some(stale) && <Badge tone="accent">есть обновление</Badge>}
+      </button>
+      {open && (
+        <ul className="cs-phone__list">
+          {resList.map(r => {
+            const s = have(r.id);
+            return (
+              <li key={r.id}>
+                <span><b>{r.name}</b> <span className="muted">{s ? `на телефоне с ${fmtTime(s.savedAt)}, ${s.rows.length.toLocaleString('ru-RU')} строк${stale(r) ? ' · реестр обновили' : ''}` : `${r.registry!.rows.toLocaleString('ru-RU')} строк`}</span></span>
+                <span className="cs-phone__btns">
+                  <Button variant={s && !stale(r) ? 'ghost' : 'primary'} icon={<IconDownload size={16} />} disabled={busy !== null} onClick={() => take(r)}>
+                    {busy === r.id ? 'Скачиваем…' : s ? 'Обновить' : 'Скачать'}
+                  </Button>
+                  {s && <Button variant="ghost" icon={<IconTrash size={16} />} title="Удалить с телефона" aria-label="Удалить с телефона" onClick={() => drop(r)} />}
+                </span>
+              </li>
+            );
+          })}
+        </ul>
+      )}
     </Card>
   );
 }

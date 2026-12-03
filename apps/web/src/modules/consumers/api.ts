@@ -20,7 +20,7 @@ export interface Visit {
   geo: { lat: number; lon: number; accuracy: number | null } | null;
   comment: string | null;
   status: 'new' | 'done';
-  createdAt: string; author: string | null;
+  createdAt: string; takenAt: string | null; author: string | null;
   doneAt: string | null; doneBy: string | null; deleteAt: string | null;
   files: VisitFile[];
 }
