@@ -1,21 +1,27 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../../auth/session.js';
 import { Button, Card, Field, TextArea, useToast } from '../../ui/kit.js';
-import { IconCamera, IconCheck, IconDoc, IconMap, IconSearch, IconTarget, IconTrash, IconUpload } from '../../ui/icons.js';
+import { IconCamera, IconCheck, IconDoc, IconMap, IconPlus, IconSearch, IconTarget, IconTrash, IconUpload } from '../../ui/icons.js';
 import { mapUrl, refreshCounts } from './api.js';
 import { enqueue, isOffline, newClientId, visitForm, type Queued } from './offline.js';
 import { MapPicker } from './MapPicker.js';
 import { shrink } from './shrink.js';
+import type { Page } from './Scanner.js';
+
+// Сканер листов ПСУ грузится, только когда монтёр приложил фото листа.
+const Scanner = lazy(() => import('./Scanner.js').then(m => ({ default: m.Scanner })));
 
 // Отметка монтёра на месте: геометка, фото объекта, ПСУ (фото или PDF).
 // Всё уходит одним запросом инженерам РИРУ своего РЭС. Нет связи — отметка
 // остаётся в телефоне и уходит сама, когда сеть появится (offline.ts).
+// Фото листа ПСУ проходит сканер (Scanner.tsx): лист выпрямлен, обрезан по краю
+// бумаги и уже сжат — в очередь и на сервер уходит именно он. PDF — как есть.
 // Геометка — по телефону («Моё место») или нажатием на карте: геолокацию может не
 // дать браузер, телефон или платформа (фрейм), карта работает всегда.
 // accuracy: null — место указано на карте вручную.
 type Geo = { lat: number; lon: number; accuracy: number | null };
 const inFrame = window.parent !== window;
-interface Picked { file: File; url: string }
+type Picked = Page | { file: File; url: string; ready?: false };
 // Дом по адресу реестра (сервер спрашивает геокодер, как в Web_abonent).
 interface Place { lat: number; lon: number; label: string; exact: boolean; sameHouse: boolean; level: 'house' | 'street' | 'place' }
 
@@ -32,6 +38,8 @@ export function VisitForm({ recordId, label, onSent }: { recordId: number; label
   const [finding, setFinding] = useState(false);
   const [photos, setPhotos] = useState<Picked[]>([]);
   const [psu, setPsu] = useState<Picked[]>([]);
+  const [scanning, setScanning] = useState<File[]>([]); // фото листов, ждущие сканера (по одному)
+  const [scanKey, setScanKey] = useState(0);
   const [comment, setComment] = useState('');
   const [busy, setBusy] = useState(false);
   const photoInput = useRef<HTMLInputElement>(null);
@@ -76,17 +84,39 @@ export function VisitForm({ recordId, label, onSent }: { recordId: number; label
     );
   };
 
-  const add = (set: typeof setPhotos, list: Picked[], input: HTMLInputElement | null, allowPdf: boolean) => {
+  const addPhotos = () => {
+    const input = photoInput.current;
     const files = [...(input?.files ?? [])];
     if (input) input.value = '';
-    const ok = files.filter(f => f.type.startsWith('image/') || /\.(heic|heif|jpe?g|png)$/i.test(f.name) || (allowPdf && isPdf(f)));
-    if (ok.length < files.length) toast(allowPdf ? 'Можно приложить фото или PDF' : 'Можно приложить только фото', 'error');
-    if (list.length + ok.length > MAX) toast(`Не больше ${MAX} файлов`, 'error');
-    set([...list, ...ok.slice(0, MAX - list.length).map(file => ({ file, url: URL.createObjectURL(file) }))]);
+    const ok = files.filter(f => f.type.startsWith('image/') || /\.(heic|heif|jpe?g|png)$/i.test(f.name));
+    if (ok.length < files.length) toast('Можно приложить только фото', 'error');
+    if (photos.length + ok.length > MAX) toast(`Не больше ${MAX} файлов`, 'error');
+    setPhotos([...photos, ...ok.slice(0, MAX - photos.length).map(file => ({ file, url: URL.createObjectURL(file) }))]);
   };
   const remove = (set: typeof setPhotos, list: Picked[], i: number) => { URL.revokeObjectURL(list[i].url); set(list.filter((_, n) => n !== i)); };
 
+  // ПСУ: PDF ложатся страницами сразу, фото листов по одному проходят сканер.
+  const addPsu = () => {
+    const input = psuInput.current;
+    const files = [...(input?.files ?? [])];
+    if (input) input.value = '';
+    const ok = files.filter(f => f.type.startsWith('image/') || /\.(heic|heif|jpe?g|png)$/i.test(f.name) || isPdf(f));
+    if (ok.length < files.length) toast('Можно приложить фото листа или PDF', 'error');
+    const room = MAX - psu.length - scanning.length;
+    if (ok.length > room) toast(`Не больше ${MAX} листов ПСУ`, 'error');
+    const take = ok.slice(0, Math.max(0, room));
+    const pdfs = take.filter(isPdf);
+    if (pdfs.length) setPsu(list => [...list, ...pdfs.map(file => ({ file, url: URL.createObjectURL(file) }))]);
+    const shots = take.filter(f => !isPdf(f));
+    if (shots.length) setScanning(list => [...list, ...shots]);
+  };
+  const nextScan = () => { setScanning(list => list.slice(1)); setScanKey(k => k + 1); };
+  const scanned = (page: Page) => { setPsu(list => [...list, page]); nextScan(); };
+  // «Переснять»: этот снимок выбрасываем и сразу открываем камеру / галерею
+  const retake = () => { nextScan(); psuInput.current?.click(); };
+
   const send = async () => {
+    if (scanning.length) { toast('Сначала закончите лист ПСУ: «Готово» или «Без обрезки»', 'error'); return; }
     if (!geo && !photos.length && !psu.length) { toast('Поставьте геометку или приложите фото объекта / ПСУ', 'error'); return; }
     setBusy(true);
     let visit: Queued | null = null;
@@ -96,7 +126,7 @@ export function VisitForm({ recordId, label, onSent }: { recordId: number; label
       visit = {
         clientId: newClientId(), recordId, label, geo, comment: comment.trim(), takenAt: new Date().toISOString(), error: null,
         photos: await Promise.all(photos.map(p => shrink(p.file, 'photo'))),
-        psu: await Promise.all(psu.map(p => shrink(p.file, 'psu'))),
+        psu: await Promise.all(psu.map(p => (p.ready ? p.file : shrink(p.file, 'psu')))),
       };
       if (!navigator.onLine) throw new ApiError(0, 'Нет связи');
       setStage('Отправляем…');
@@ -115,7 +145,7 @@ export function VisitForm({ recordId, label, onSent }: { recordId: number; label
   };
   const done = () => {
     [...photos, ...psu].forEach(p => URL.revokeObjectURL(p.url));
-    setGeo(null); setShowMap(false); setPlaces(null); setPhotos([]); setPsu([]); setComment('');
+    setGeo(null); setShowMap(false); setPlaces(null); setPhotos([]); setPsu([]); setScanning([]); setComment('');
     refreshCounts();
     onSent();
   };
@@ -159,15 +189,23 @@ export function VisitForm({ recordId, label, onSent }: { recordId: number; label
       <div className="cs-visit__step">
         <div className="cs-visit__label"><IconCamera size={20} /><b>Фото объекта</b><span className="muted">{photos.length}/{MAX}</span></div>
         <Thumbs list={photos} onRemove={i => remove(setPhotos, photos, i)} />
-        <input ref={photoInput} type="file" accept="image/*,.heic,.heif" multiple hidden onChange={() => add(setPhotos, photos, photoInput.current, false)} />
+        <input ref={photoInput} type="file" accept="image/*,.heic,.heif" multiple hidden onChange={addPhotos} />
         <Button icon={<IconCamera size={18} />} onClick={() => photoInput.current?.click()} disabled={photos.length >= MAX}>Сфотографировать / выбрать</Button>
       </div>
 
       <div className="cs-visit__step">
-        <div className="cs-visit__label"><IconDoc size={20} /><b>ПСУ</b><span className="muted">фото листов или PDF — инженер получит один PDF</span></div>
-        <Thumbs list={psu} onRemove={i => remove(setPsu, psu, i)} />
-        <input ref={psuInput} type="file" accept="image/*,.heic,.heif,application/pdf,.pdf" multiple hidden onChange={() => add(setPsu, psu, psuInput.current, true)} />
-        <Button icon={<IconUpload size={18} />} onClick={() => psuInput.current?.click()} disabled={psu.length >= MAX}>Приложить ПСУ</Button>
+        <div className="cs-visit__label"><IconDoc size={20} /><b>ПСУ</b><span className="muted">{psu.length ? `${psu.length}/${MAX} · ` : ''}фото листов или PDF — инженер получит один PDF</span></div>
+        <Thumbs list={psu} removeTitle="Удалить страницу" onRemove={i => remove(setPsu, psu, i)} />
+        <input ref={psuInput} type="file" accept="image/*,.heic,.heif,application/pdf,.pdf" multiple hidden onChange={addPsu} />
+        {scanning.length > 0 && (
+          <Suspense fallback={<p className="muted">Открываем сканер…</p>}>
+            <Scanner key={scanKey} file={scanning[0]} page={psu.length + 1} onDone={scanned} onRetake={retake} />
+            {scanning.length > 1 && <p className="muted">Ещё листов на обработку: {scanning.length - 1}</p>}
+          </Suspense>
+        )}
+        {!scanning.length && (psu.length
+          ? <Button icon={<IconPlus size={18} />} onClick={() => psuInput.current?.click()} disabled={psu.length >= MAX}>Добавить страницу</Button>
+          : <Button icon={<IconUpload size={18} />} onClick={() => psuInput.current?.click()}>Приложить ПСУ</Button>)}
       </div>
 
       <Field label="Комментарий" hint="Необязательно: где установлен ПУ, что заметили">
@@ -181,7 +219,7 @@ export function VisitForm({ recordId, label, onSent }: { recordId: number; label
   );
 }
 
-function Thumbs({ list, onRemove }: { list: Picked[]; onRemove: (i: number) => void }) {
+function Thumbs({ list, onRemove, removeTitle = 'Убрать' }: { list: Picked[]; onRemove: (i: number) => void; removeTitle?: string }) {
   if (!list.length) return null;
   return (
     <ul className="cs-thumbs">
@@ -190,7 +228,7 @@ function Thumbs({ list, onRemove }: { list: Picked[]; onRemove: (i: number) => v
           {isPdf(p.file) ? <span className="cs-thumb__file"><IconDoc size={22} />PDF</span>
             : <img src={p.url} alt="" onError={e => { (e.currentTarget.parentElement as HTMLElement).classList.add('is-raw'); }} />}
           <span className="cs-thumb__name">{p.file.name}</span>
-          <Button variant="ghost" icon={<IconTrash size={16} />} title="Убрать" aria-label="Убрать" onClick={() => onRemove(i)} />
+          <Button variant="ghost" icon={<IconTrash size={16} />} title={removeTitle} aria-label={removeTitle} onClick={() => onRemove(i)} />
         </li>
       ))}
     </ul>

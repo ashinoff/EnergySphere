@@ -107,6 +107,41 @@
 .cs-thumb__name { font-size: 12px; color: var(--text-soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cs-thumb .btn { position: absolute; top: 4px; right: 4px; width: 34px; height: 34px; min-height: 0; background: rgba(255, 255, 255, .9); }
 
+/* Сканер листа ПСУ: результат, режимы, углы пальцем */
+.cs-scan { justify-self: stretch; display: grid; gap: 12px; padding: 14px; border-radius: 14px; background: var(--surface-2); }
+.cs-scan__top { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.cs-scan__top b { font-size: 15px; }
+.cs-scan__note { margin: 0; padding: 10px 12px; border-radius: 10px; background: var(--warn-bg); color: var(--text); font-size: 14px; }
+.cs-scan > .muted { margin: 0; font-size: 14px; }
+.cs-scan__page { position: relative; justify-self: center; max-width: 100%; }
+.cs-scan__page img { display: block; max-width: 100%; max-height: 62vh; border-radius: 6px; background: #fff; box-shadow: var(--shadow); }
+.cs-scan__page.is-busy img { opacity: .45; }
+.cs-scan__busy { position: absolute; inset: 0; display: grid; place-items: center; font-weight: 700; color: var(--accent-strong); }
+.cs-scan__actions { display: flex; flex-wrap: wrap; gap: 10px; justify-content: flex-end; }
+.cs-corners { position: relative; justify-self: center; max-width: 100%; touch-action: none; user-select: none; -webkit-user-select: none; }
+.cs-corners img { display: block; width: 100%; height: 100%; border-radius: 6px; pointer-events: none; -webkit-touch-callout: none; }
+.cs-corners svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
+.cs-corners__shade { fill: rgba(20, 24, 30, .45); }
+.cs-corners__edge { fill: none; stroke: var(--accent-strong); stroke-width: 3; vector-effect: non-scaling-stroke; }
+/* Угол: зона нажатия 48 px, видимый кружок 26 px */
+.cs-corner {
+  position: absolute; width: 48px; height: 48px; margin: -24px 0 0 -24px; padding: 0; border: 0; background: none;
+  cursor: grab; touch-action: none; -webkit-tap-highlight-color: transparent;
+}
+.cs-corner::after {
+  content: ''; position: absolute; inset: 11px; border-radius: 50%; border: 3px solid #fff;
+  background: var(--accent-strong); box-shadow: 0 1px 6px rgba(0, 0, 0, .45);
+}
+.cs-corner.is-active::after, .cs-corner:focus-visible::after { inset: 7px; }
+.cs-corner:focus-visible { outline: none; }
+.cs-loupe {
+  position: absolute; top: 8px; width: 110px; height: 110px; border-radius: 50%; border: 3px solid #fff;
+  background-repeat: no-repeat; box-shadow: var(--shadow-pop); pointer-events: none;
+}
+.cs-loupe::before, .cs-loupe::after { content: ''; position: absolute; background: var(--accent-strong); }
+.cs-loupe::before { left: 50%; top: 30%; bottom: 30%; width: 2px; margin-left: -1px; }
+.cs-loupe::after { top: 50%; left: 30%; right: 30%; height: 2px; margin-top: -1px; }
+
 /* ── Отметки у инженера ─────────────────────────────────────────────── */
 .cs-visits { display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); gap: 16px; align-items: start; }
 .card.cs-visit-card { margin: 0; display: grid; gap: 10px; }
@@ -146,6 +181,10 @@
   .cs-sections { grid-template-columns: 1fr; }
   .cs-visits, .cs-registries { grid-template-columns: 1fr; }
   .cs-visit__step > .btn, .cs-visit__send .btn, .cs-visit__geo-actions .btn { flex: 1 1 100%; width: 100%; }
+  .cs-scan { padding: 10px; }
+  .cs-scan__actions .btn { flex: 1 1 100%; }
+  .cs-scan__actions .btn--icon-only { flex: none; }
+  .cs-scan__actions .btn--icon-only + .btn--primary { flex: 1 1 0; }
   .cs-map { height: 300px; }
   .cs-visit-card__facts > div { grid-template-columns: 96px 1fr; }
   .cs-result { padding: 14px 16px; }

@@ -47,3 +47,5 @@ export const IconCheckCircle = (p: P) => <svg {...base(p)}><circle cx="12" cy="1
 export const IconPie = (p: P) => <svg {...base(p)}><path d="M12 3v9h9" /><path d="M9 3.5A9 9 0 1 0 20.5 15" /></svg>;
 export const IconSliders = (p: P) => <svg {...base(p)}><path d="M4 7h10M18 7h2M4 17h4M12 17h8" /><circle cx="16" cy="7" r="2" /><circle cx="10" cy="17" r="2" /></svg>;
 export const IconCpu = (p: P) => <svg {...base(p)}><rect x="7" y="7" width="10" height="10" rx="2" /><path d="M12 3v4M12 17v4M3 12h4M17 12h4" /></svg>;
+export const IconRotate = (p: P) => <svg {...base(p)}><path d="M20 11a8 8 0 1 0-2.3 5.7" /><path d="M20 4v7h-7" /></svg>;
+export const IconCrop = (p: P) => <svg {...base(p)}><path d="M6 2.5V18h15.5" /><path d="M2.5 6H18v15.5" /></svg>;
