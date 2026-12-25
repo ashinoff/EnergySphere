@@ -4,7 +4,7 @@
 // мы снова обращаемся к платформе (app-ready).
 
 const KEY = 'energysphere.auth.v1';
-const PLATFORM_ORIGIN = import.meta.env.VITE_PLATFORM_ORIGIN || 'https://sue-system-2-ashinoff.waw0.amvera.tech';
+const PLATFORM_ORIGIN = import.meta.env.VITE_PLATFORM_ORIGIN || 'https://sue-system-2-ashinoff.waw0.amvera.dev';
 export const EMBEDDED = (() => { try { return window.self !== window.top; } catch { return true; } })();
 
 interface Stored { accessToken: string; refreshToken: string | null; expiresAt: number }

@@ -1,5 +1,5 @@
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from 'jose';
-import { config, oidcBase } from '../config.js';
+import { config, oidcBase, oidcIssuers } from '../config.js';
 import { HttpError } from '../db.js';
 
 // Вход — через платформенный Keycloak, но его страница пользователю не
@@ -22,7 +22,7 @@ export function createVerifier(keys?: JWTVerifyGetKey): Verify {
   return async token => {
     let payload;
     try {
-      ({ payload } = await jwtVerify(token, jwks, { issuer: oidcBase(), algorithms: ['RS256'], requiredClaims: ['sub', 'exp'] }));
+      ({ payload } = await jwtVerify(token, jwks, { issuer: oidcIssuers(), algorithms: ['RS256'], requiredClaims: ['sub', 'exp'] }));
     } catch {
       throw new HttpError(401, 'Сессия истекла. Войдите заново.');
     }
